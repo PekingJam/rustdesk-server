@@ -61,7 +61,9 @@ impl BytesCodec {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Too big packet"));
         }
         src.advance(head_len);
-        src.reserve(n);
+        // Do not reserve based on the announced length: it is unauthenticated input, and
+        // `reserve(n)` asks the allocator for n bytes up front (aborting the process when the
+        // request cannot be satisfied). The read buffer grows as bytes actually arrive instead.
         Ok(Some(n))
     }
 
@@ -276,5 +278,54 @@ mod tests {
         } else {
             panic!();
         }
+    }
+
+    #[test]
+    fn test_oversized_header_does_not_reserve() {
+        // "stats\r\n" is 4 bytes of header announcing 0x3FC63F20 >> 2 = 488135964 bytes.
+        // Decoding the header alone must not allocate that buffer.
+        let mut codec = BytesCodec::new();
+        let mut buf = BytesMut::from(&b"stats\r\n"[..]);
+        let cap = buf.capacity();
+        assert!(matches!(codec.decode(&mut buf), Ok(None)));
+        assert!(buf.capacity() <= cap && buf.capacity() < 1024);
+        assert_eq!(buf.len(), 3);
+    }
+
+    #[test]
+    fn test_max_packet_length_rejects_oversized_header() {
+        let mut codec = BytesCodec::new();
+        codec.set_max_packet_length(64 << 10);
+        let mut framed = BytesMut::new();
+        BytesCodec::new()
+            .encode(Bytes::from(vec![0u8; (64 << 10) + 1]), &mut framed)
+            .unwrap();
+        let head_len = ((framed[0] & 0x3) + 1) as usize;
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&framed[..head_len]);
+        let err = codec.decode(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(buf.capacity() <= 16);
+    }
+
+    #[test]
+    fn test_large_message_arrives_in_chunks() {
+        let len = 1 << 20;
+        let mut enc = BytesCodec::new();
+        let mut wire = BytesMut::new();
+        enc.encode(Bytes::from(vec![9u8; len]), &mut wire).unwrap();
+        let mut dec = BytesCodec::new();
+        let mut buf = BytesMut::new();
+        let mut got = None;
+        for chunk in wire.chunks(4096) {
+            buf.extend_from_slice(chunk);
+            if let Some(data) = dec.decode(&mut buf).unwrap() {
+                got = Some(data);
+                break;
+            }
+        }
+        let got = got.expect("message was not reassembled");
+        assert_eq!(got.len(), len);
+        assert!(got.iter().all(|&b| b == 9));
     }
 }
